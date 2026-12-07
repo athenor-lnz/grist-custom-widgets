@@ -4,7 +4,7 @@ grist.ready({requiredAccess: 'full'});
 
 const $ = q => document.querySelector(q);
 const $$ = q => [...document.querySelectorAll(q)];
-const VERSION = '0.3.2';
+const VERSION = '0.3.3';
 const SCHEMA = 'grist-acl-studio/v1';
 
 const state = {
@@ -595,44 +595,41 @@ async function applyImportedPolicy() {
   status('Application des permissions…', 'warn', 0);
 
   try {
-    // Grist ne résout pas les références ACLRule vers les identifiants
-    // temporaires d'ACLResource au sein du même lot.
-    // On crée d'abord les ressources manquantes, puis on relit leurs
-    // identifiants définitifs avant de créer les règles.
+    // Tout est écrit en UNE seule transaction : Grist recharge le document
+    // dès que les règles d'accès changent, ce qui interrompait le widget
+    // entre la création des ressources et celle des règles.
+    // Les nouvelles ressources reçoivent un identifiant explicite
+    // (plus grand identifiant existant + 1, + 2…) pour que les règles
+    // puissent y faire référence dans le même lot.
     let actualResources = await fetchRows('_grist_ACLResources');
+    const currentRules = await fetchRows('_grist_ACLRules');
+    const resourceIdByKey = new Map(actualResources.map(r => [resourceKey(r.tableId, r.colIds), Number(r.id)]));
+    const ruleActions = [];
+    const newIds = new Set();
+    let nextId = actualResources.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
     for (const change of changes) {
       const target = change.target;
       const key = resourceKey(target.table, target.columns);
-      if (!actualResources.some(r => resourceKey(r.tableId, r.colIds) === key)) {
-        await grist.docApi.applyUserActions([['AddRecord', '_grist_ACLResources', null, {
+      if (!resourceIdByKey.has(key)) {
+        nextId += 1;
+        ruleActions.push(['AddRecord', '_grist_ACLResources', nextId, {
           tableId: text(target.table), colIds: canonCols(target.columns)
-        }]]);
-        actualResources = await fetchRows('_grist_ACLResources');
-        if (!actualResources.some(r => resourceKey(r.tableId, r.colIds) === key)) {
-          throw new Error(`Ressource ${target.table} créée mais introuvable lors de la relecture.`);
+        }]);
+        resourceIdByKey.set(key, nextId);
+        newIds.add(nextId);
+      }
+      const resourceId = resourceIdByKey.get(key);
+
+      // Ressource existante : on remplace ses règles dans la même transaction.
+      if (!newIds.has(resourceId)) {
+        for (const rule of currentRules.filter(r =>
+          Number(r.resource) === resourceId && !text(r.userAttributes).trim())) {
+          ruleActions.push(['RemoveRecord', '_grist_ACLRules', rule.id]);
         }
-      }
-    }
-
-    const ruleActions = [];
-    const currentRules = await fetchRows('_grist_ACLRules');
-    for (const change of changes) {
-      const target = change.target;
-      const resource = actualResources.find(r =>
-        resourceKey(r.tableId, r.colIds) === resourceKey(target.table, target.columns));
-      if (!resource || !(Number(resource.id) > 0)) {
-        throw new Error(`Identifiant invalide pour ${target.table}.`);
-      }
-
-      // On conserve la ressource existante et remplace ses règles
-      // dans une même transaction plutôt que de la supprimer.
-      for (const rule of currentRules.filter(r =>
-        Number(r.resource) === Number(resource.id) && !text(r.userAttributes).trim())) {
-        ruleActions.push(['RemoveRecord', '_grist_ACLRules', rule.id]);
       }
       (target.rules || []).forEach((rule, index) => {
         const fields = {
-          resource: Number(resource.id),
+          resource: resourceId,
           aclFormula: text(rule.when),
           permissionsText: text(rule.permissions),
           rulePos: (index + 1) * 1000
@@ -642,6 +639,7 @@ async function applyImportedPolicy() {
         ruleActions.push(['AddRecord', '_grist_ACLRules', null, fields]);
       });
     }
+    status('Écriture des règles… Grist va recharger le document.', 'warn', 0);
     await grist.docApi.applyUserActions(ruleActions);
 
     // Pas de faux positif : on vérifie les règles réellement persistées.

@@ -28,4 +28,4 @@ https://athenor-lnz.github.io/grist-custom-widgets/grist-acl-studio/
 
 ## Version
 
-0.3.0
+0.3.3
